@@ -10,13 +10,17 @@ if ! security find-certificate -c "$signing_identity" >/dev/null 2>&1; then
 fi
 
 swift build -c release
-output_dir="dist"
+output_dir="${WINDOW_SWITCHER_OUTPUT_DIR:-dist}"
 app_bundle="$output_dir/Window Switcher.app"
 mkdir -p "$output_dir"
 rm -rf "$app_bundle"
 mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
+mkdir -p "$app_bundle/Contents/Frameworks"
 cp .build/release/WindowSwitcher "$app_bundle/Contents/MacOS/WindowSwitcher"
+cp -R .build/release/Sparkle.framework "$app_bundle/Contents/Frameworks/Sparkle.framework"
+install_name_tool -add_rpath '@executable_path/../Frameworks' "$app_bundle/Contents/MacOS/WindowSwitcher"
 cp Info.plist "$app_bundle/Contents/Info.plist"
 cp AppIcon.icns "$app_bundle/Contents/Resources/AppIcon.icns"
-codesign --force --deep --sign "$signing_identity" --identifier local.windowswitcher.app "$app_bundle"
+# 保留 Sparkle 官方 framework 及其辅助程序各自的签名和标识，只签署外层应用。
+codesign --force --sign "$signing_identity" --identifier local.windowswitcher.app "$app_bundle"
 echo "Built $app_bundle"

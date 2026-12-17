@@ -28,3 +28,11 @@ swift build -c release
 ```
 
 本地产物统一生成在 `dist/`。
+
+## 自动更新
+
+应用使用 Sparkle 自动检查更新，也可从菜单栏选择“检查更新…”。发布时先执行 `./build-dmg.sh`，再执行 `sh scripts/prepare-update.sh`，并将生成的 DMG 和 `appcast.xml` 上传到对应版本的 GitHub Release。最新 Release 必须包含 `appcast.xml`，否则已安装的应用无法检查更新。
+
+版本号遵循 `主版本.功能版本.修复版本`：新增功能递增第二位并将第三位置零，修复问题递增第三位。
+
+更新签名私钥保存在发布机器的钥匙串中，账户名为 `local.windowswitcher.updates`。请安全备份私钥；丢失后无法为已安装版本签发更新。已发布的不含 Sparkle 的旧版本需要手动安装支持自动更新的新版本。

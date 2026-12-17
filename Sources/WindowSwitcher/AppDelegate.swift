@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import ApplicationServices
 import Darwin
 import ServiceManagement
+import Sparkle
 // 应用协调器：管理菜单栏、全局键盘监听，以及一次 Cmd 按下到松开的切换会话。
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let catalog = WindowCatalog()
@@ -24,8 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlayDelay: TimeInterval = 0.18
     private var statusItem: NSStatusItem!
     private var launchAtLoginItem: NSMenuItem?
+    private lazy var updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        _ = updater
         installStatusItem()
         requestAccessibilityPermission()
         focusObserver.onWindowsChanged = { [weak self] in self?.catalog.refresh() }
@@ -74,6 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         aboutItem.target = self
         menu.addItem(aboutItem)
 
+        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let quitItem = NSMenuItem(title: "退出 WindowSwitcher", action: #selector(quitFromMenu), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -82,6 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func refreshFromMenu() { refresh() }
+
+    @objc private func checkForUpdates() {
+        updater.checkForUpdates(nil)
+    }
 
     @objc private func showAbout() {
         // 系统关于窗口从应用的 Info.plist 读取版本，保持与打包版本一致。

@@ -4,7 +4,7 @@ set -eu
 ./build-app.sh
 
 version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
-output_dir="dist"
+output_dir="${WINDOW_SWITCHER_OUTPUT_DIR:-dist}"
 image_path="$output_dir/WindowSwitcher-$version-macos-arm64.dmg"
 staging_dir=$(mktemp -d)
 trap 'rm -rf "$staging_dir"' EXIT
