@@ -15,98 +15,53 @@ final class WindowCatalog {
         let frame: CGRect
     }
 
-    private struct FrontmostWindow {
-        let element: AXUIElement
-        let pid: pid_t
-        let frame: CGRect
+    private var history = WindowFocusHistory<WindowIdentity>()
+    private var cached: [WindowIdentity: SwitchableWindow] = [:]
+    private let queue = DispatchQueue(label: "WindowSwitcher.inventory", qos: .userInitiated)
+    private var refreshing = false
+    private var needsRefresh = false
+
+    func recordFocusedWindow(_ id: WindowIdentity) {
+        history.record(id)
+        if cached[id] == nil { refresh() }
     }
 
-    // recentIDs 的首项是最近使用窗口；它是 Cmd+Tab 默认选中“上一个窗口”的依据。
-    private var recentIDs: [WindowIdentity] = []
-    private var lastSeen: [WindowIdentity: Date] = [:]
-    private let historyRetention: TimeInterval = 30
-    private(set) var frontmostID: WindowIdentity?
-    private var knownWindows: [SwitchableWindow] = []
-
-    func windows() -> [SwitchableWindow] {
-        // 台前调度会从 CG 的 on-screen 列表移除非活动组，不能据此限定候选应用。
-        // 统一从 AX 普通窗口生成列表，保证台前调度开关不影响窗口数量与顺序。
-        var current = switchableWindows(displayBounds: currentDisplayBounds())
-
-        // 先按稳定 ID 去重，再把本次查询结果回填到已有 MRU 队列；查询顺序不会直接决定展示顺序。
-        var currentByID: [WindowIdentity: SwitchableWindow] = [:]
-        current = current.filter { window in
-            guard currentByID[window.id] == nil else { return false }
-            currentByID[window.id] = window
-            return true
+    // 扫描期间继续接收焦点。扫描结果只更新候选集，不能覆盖已确认的焦点顺序。
+    func refresh() {
+        guard !refreshing else {
+            needsRefresh = true
+            return
         }
-        knownWindows = current
-        if let focused = frontmostAccessibilityWindow(),
-           let focusedWindow = matchingWindow(in: current, pid: focused.pid, element: focused.element, frame: focused.frame) {
-            markRecent(focusedWindow.id)
-        } else {
-            // 当前焦点可能不在候选列表中，不能沿用上次焦点并跳过错误的窗口。
-            frontmostID = nil
-        }
-        let now = Date()
-        for id in currentByID.keys { lastSeen[id] = now }
-        // Stage Manager can remove a window from both APIs briefly while it
-        // moves between the active area and the thumbnail rail. Keep its MRU
-        // position for a short grace period, but do not return it unless it is
-        // present in the current filtered window list.
-        recentIDs.removeAll { id in
-            guard currentByID[id] == nil else { return false }
-            guard let seen = lastSeen[id] else { return true }
-            return now.timeIntervalSince(seen) > historyRetention
-        }
-        let currentOrder = current.map(\.id)
-        let unseen = currentOrder.filter { !recentIDs.contains($0) }
-        recentIDs.append(contentsOf: unseen)
-        return recentIDs.compactMap { currentByID[$0] }
-    }
-
-    func recordFocusedWindow(pid: pid_t, element: AXUIElement) {
-        // 只接受精确 AX 身份，不能用相同尺寸/位置猜测同一应用的窗口。
-        if let window = knownWindows.first(where: { $0.pid == pid && accessibilityElementsMatch($0.accessibilityElement, element) }) {
-            markRecent(window.id)
-        } else {
-            // 焦点可能是上次刷新之后新建的窗口；重新发现后再做精确匹配。
-            let current = switchableWindows(displayBounds: nil)
-            knownWindows = current
-            if let window = current.first(where: { $0.pid == pid && accessibilityElementsMatch($0.accessibilityElement, element) }) {
-                markRecent(window.id)
+        refreshing = true
+        let apps = NSWorkspace.shared.runningApplications
+        queue.async {
+            let windows = self.switchableWindows(apps)
+            DispatchQueue.main.async {
+                self.cached = Dictionary(windows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                self.history.reconcile(windows.map(\.id))
+                self.refreshing = false
+                if self.needsRefresh {
+                    self.needsRefresh = false
+                    self.refresh()
+                }
             }
         }
     }
 
-    func frontmostWindow(in windows: [SwitchableWindow]) -> SwitchableWindow? {
-        guard let focused = frontmostAccessibilityWindow() else { return nil }
-        return matchingWindow(in: windows, pid: focused.pid, element: focused.element, frame: focused.frame)
-    }
-
-    func matchesFrontmost(_ window: SwitchableWindow) -> Bool {
-        guard let focused = frontmostAccessibilityWindow(), focused.pid == window.pid else { return false }
-        return accessibilityElementsMatch(window.accessibilityElement, focused.element) || framesMatch(window.frame, focused.frame)
-    }
-
-    func index(of reference: SwitchableWindow, in windows: [SwitchableWindow]) -> Int? {
-        windows.firstIndex { candidate in
-            candidate.pid == reference.pid &&
-            (accessibilityElementsMatch(candidate.accessibilityElement, reference.accessibilityElement) ||
-                candidate.id == reference.id ||
-                (candidate.title == reference.title && framesMatch(candidate.frame, reference.frame)))
+    func snapshot(current: WindowIdentity?, pending: WindowIdentity?, reverse: Bool) -> ([SwitchableWindow], Int) {
+        let bounds = currentDisplayBounds()
+        let visible = cached.values.filter { window in
+            bounds?.contains(CGPoint(x: window.frame.midX, y: window.frame.midY)) ?? true
         }
+        let ids = history.snapshot(visible: Set(visible.map(\.id)), pending: pending)
+        let index = WindowFocusHistory.initialIndex(ids, current: pending ?? current ?? history.current, reverse: reverse)
+        return (ids.compactMap { cached[$0] }, index)
     }
 
-    func matches(_ lhs: SwitchableWindow, _ rhs: SwitchableWindow) -> Bool {
-        lhs.pid == rhs.pid &&
-            (accessibilityElementsMatch(lhs.accessibilityElement, rhs.accessibilityElement) || lhs.id == rhs.id)
-    }
-
-    private func switchableWindows(displayBounds: CGRect?) -> [SwitchableWindow] {
+    private func switchableWindows(_ apps: [NSRunningApplication]) -> [SwitchableWindow] {
         // AX 是跨进程 UI 自动化接口；这里类似批量调用各应用的“列出窗口”能力。
         // 不依赖 CG 的 on-screen 列表，避免台前调度隐藏非活动窗口组时遗漏候选。
-        NSWorkspace.shared.runningApplications.flatMap { app -> [SwitchableWindow] in
+        apps.flatMap { app -> [SwitchableWindow] in
             let pid = app.processIdentifier
             guard pid != ProcessInfo.processInfo.processIdentifier,
                   app.activationPolicy == .regular,
@@ -121,58 +76,18 @@ final class WindowCatalog {
                       !isUnmarkedDialog,
                       !axWindow.frame.isEmpty,
                       axWindow.frame.width > 80,
-                      axWindow.frame.height > 50,
-                      // 窗口跨屏时按中心点归属，避免其他显示器的窗口混入当前列表。
-                      displayBounds == nil || displayBounds!.contains(CGPoint(x: axWindow.frame.midX, y: axWindow.frame.midY)) else { return nil }
+                      axWindow.frame.height > 50 else { return nil }
                 let title = axWindow.title.isEmpty ? appName : axWindow.title
                 guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 return SwitchableWindow(
-                    id: accessibilityIdentity(pid: pid, window: axWindow),
+                    id: WindowIdentity(pid: pid, element: axWindow.element),
                     appName: appName,
                     title: title,
-                    pid: pid,
                     icon: applicationIcon(for: pid, app: app),
-                    frame: axWindow.frame,
-                    accessibilityElement: axWindow.element
+                    frame: axWindow.frame
                 )
             }
         }
-    }
-
-    private func accessibilityIdentity(pid: pid_t, window: AccessibilityWindow) -> WindowIdentity {
-        // CFHash 与 CFEqual 一致，既能跨 AX 包装对象保持稳定，也能区分同应用中几何位置相同的窗口。
-        return .accessibility(pid: pid, elementHash: CFHash(window.element))
-    }
-
-    private func accessibilityElementsMatch(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
-        guard let lhs, let rhs else { return false }
-        return CFEqual(lhs, rhs)
-    }
-
-    private func matchingWindow(in windows: [SwitchableWindow], pid: pid_t, element: AXUIElement, frame: CGRect) -> SwitchableWindow? {
-        windows.first { $0.pid == pid && accessibilityElementsMatch($0.accessibilityElement, element) }
-    }
-
-    private func markRecent(_ id: WindowIdentity) {
-        recentIDs.removeAll { $0 == id }
-        recentIDs.insert(id, at: 0)
-        lastSeen[id] = Date()
-        frontmostID = id
-    }
-
-    private func frontmostAccessibilityWindow() -> FrontmostWindow? {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(axApp, attribute as CFString, &value) == .success,
-                  value != nil else { continue }
-            let element = value as! AXUIElement
-            guard let frame = axFrame(element) else { continue }
-            return FrontmostWindow(element: element, pid: app.processIdentifier, frame: frame)
-        }
-        return nil
     }
 
     private func currentDisplayBounds() -> CGRect? {
@@ -189,10 +104,12 @@ final class WindowCatalog {
 
     private func accessibilityWindows(pid: pid_t) -> [AccessibilityWindow] {
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
               let windows = value as? [AXUIElement] else { return [] }
         return windows.compactMap { window in
+            AXUIElementSetMessagingTimeout(window, 0.15)
             guard let frame = axFrame(window) else { return nil }
             var titleValue: CFTypeRef?
             var subroleValue: CFTypeRef?
@@ -225,11 +142,6 @@ final class WindowCatalog {
         }
     }
 
-    private func accessibilityWindow(pid: pid_t, frame: CGRect) -> (title: String, subrole: String, isModal: Bool)? {
-        guard let window = accessibilityWindows(pid: pid).first(where: { framesMatch($0.frame, frame) }) else { return nil }
-        return (window.title, window.subrole, window.isModal)
-    }
-
     private func axFrame(_ window: AXUIElement) -> CGRect? {
         var positionValue: CFTypeRef?
         var sizeValue: CFTypeRef?
@@ -243,11 +155,6 @@ final class WindowCatalog {
         var size = CGSize.zero
         guard AXValueGetValue(positionAX, .cgPoint, &position), AXValueGetValue(sizeAX, .cgSize, &size) else { return nil }
         return CGRect(origin: position, size: size)
-    }
-
-    private func framesMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
-        abs(lhs.minX - rhs.minX) < 2 && abs(lhs.minY - rhs.minY) < 2 &&
-        abs(lhs.width - rhs.width) < 2 && abs(lhs.height - rhs.height) < 2
     }
 
     private func applicationIcon(for pid: pid_t, app: NSRunningApplication?) -> NSImage {

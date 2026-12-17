@@ -6,11 +6,20 @@ import Darwin
 import ServiceManagement
 // 应用协调器：管理菜单栏、全局键盘监听，以及一次 Cmd 按下到松开的切换会话。
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let catalog = WindowCatalog(); private let activator = WindowActivator(); private let panel = OverlayPanel()
-    // tap 是系统级键盘事件监听。它不是普通 AppKit 快捷键，因此需要辅助功能授权。
-    private var tap: CFMachPort?; private var windows: [SwitchableWindow] = []; private var selected = 0; private var held = false; private var sessionActive = false; private var tabPressed = false; private var overlayTimer: Timer?; private var bypassingFullscreenApplication = false
-    private lazy var focusObserver = WindowFocusObserver { [weak self] pid, element in
-        self?.catalog.recordFocusedWindow(pid: pid, element: element)
+    private let catalog = WindowCatalog()
+    private let panel = OverlayPanel()
+    private var tap: CFMachPort?
+    private var windows: [SwitchableWindow] = []
+    private var selected = 0
+    private var sessionActive = false
+    private var bypassingFullscreenApplication = false
+    private var overlayTimer: Timer?
+    private lazy var activation = WindowActivationCoordinator { [weak self] id in
+        self?.focusObserver.invalidateReads()
+        self?.catalog.recordFocusedWindow(id)
+    }
+    private lazy var focusObserver: WindowFocusObserver = WindowFocusObserver { [weak self] id in
+        self?.activation.observe(id)
     }
     private let overlayDelay: TimeInterval = 0.18
     private var statusItem: NSStatusItem!
@@ -19,7 +28,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
         installStatusItem()
         requestAccessibilityPermission()
+        focusObserver.onWindowsChanged = { [weak self] in self?.catalog.refresh() }
         focusObserver.start()
+        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            focusObserver.scheduleRead(pid)
+        }
         installEventTap()
         refresh()
     }
@@ -125,9 +138,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quitFromMenu() {
         NSApp.terminate(nil)
     }
-    private func refresh() { windows = catalog.windows() }
+    private func refresh() { catalog.refresh() }
     private func installEventTap() {
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue) | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+        let types: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             let delegate = Unmanaged<AppDelegate>.fromOpaque(refcon!).takeUnretainedValue()
             return delegate.handle(type: type, event: event)
@@ -144,6 +158,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Unmanaged.passUnretained(event)
         }
 
+        if type == .leftMouseDown || type == .rightMouseDown {
+            // 点击发生在系统更新焦点之前，只让旧确认失效，实际顺序仍由窗口焦点决定。
+            activation.cancel()
+            focusObserver.invalidateReads()
+            return Unmanaged.passUnretained(event)
+        }
+
         let startedAt = CFAbsoluteTimeGetCurrent()
         defer {
             let duration = CFAbsoluteTimeGetCurrent() - startedAt
@@ -153,70 +174,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let flags = event.flags
         if type == .flagsChanged {
-            // Command 按下时创建一次切换会话；松开时提交当前选中的窗口。
-            held = flags.contains(.maskCommand)
-            if held && !sessionActive && isFrontmostApplicationFullscreen() {
-                bypassingFullscreenApplication = true
-                return Unmanaged.passUnretained(event)
-            }
-            if bypassingFullscreenApplication {
-                if !held { bypassingFullscreenApplication = false }
-                return Unmanaged.passUnretained(event)
-            }
-            if held && !sessionActive {
-                refresh()
-                selected = initialSelection(reverse: flags.contains(.maskShift))
-                sessionActive = true
-                tabPressed = false
-            }
-            if !held && sessionActive {
-                if panel.isVisible {
+            if !flags.contains(.maskCommand) {
+                bypassingFullscreenApplication = false
+                if sessionActive {
                     finish()
                     return nil
                 }
-                overlayTimer?.invalidate()
-                overlayTimer = nil
-                if tabPressed && !windows.isEmpty {
-                    let target = windows[selected]
-                    activateSelection(target)
-                    sessionActive = false
-                    tabPressed = false
-                    return nil
-                }
-                // Command by itself is not a switch request. Keep the event
-                // flowing to macOS and discard the temporary session state.
-                sessionActive = false
             }
             return Unmanaged.passUnretained(event)
         }
-        guard type == .keyDown, flags.contains(.maskCommand), event.getIntegerValueField(.keyboardEventKeycode) == 48 else { return Unmanaged.passUnretained(event) }
-        if bypassingFullscreenApplication || isFrontmostApplicationFullscreen() {
+        guard type == .keyDown, flags.contains(.maskCommand),
+              event.getIntegerValueField(.keyboardEventKeycode) == 48 else { return Unmanaged.passUnretained(event) }
+        if bypassingFullscreenApplication { return Unmanaged.passUnretained(event) }
+        let reverse = flags.contains(.maskShift)
+        if sessionActive {
+            cycleSelection(reverse: reverse)
+            if panel.isVisible { showPanel() }
+            return nil
+        }
+
+        // 第一次 Tab 才冻结候选顺序。后台通知只影响下一轮切换。
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let current = pid.flatMap(WindowFocusObserver.focusedWindow)
+        if let current, isFullscreen(current.element) {
             bypassingFullscreenApplication = true
             return Unmanaged.passUnretained(event)
         }
-        if !sessionActive {
-            refresh()
-            selected = initialSelection(reverse: flags.contains(.maskShift))
-            sessionActive = true
+        if let current {
+            activation.observe(current)
         }
-        if !tabPressed {
-            tabPressed = true
-            scheduleOverlay()
-        } else if panel.isVisible {
-            cycleSelection(reverse: flags.contains(.maskShift))
-            showPanel()
-        } else if !windows.isEmpty {
-            // A repeated Tab during the delay still changes the eventual target.
-            cycleSelection(reverse: flags.contains(.maskShift))
-        }
+        (windows, selected) = catalog.snapshot(current: current, pending: activation.target, reverse: reverse)
+        refresh()
+        guard !windows.isEmpty else { return Unmanaged.passUnretained(event) }
+        sessionActive = true
+        scheduleOverlay()
         return nil
     }
+
     private func scheduleOverlay() {
         overlayTimer?.invalidate()
         overlayTimer = Timer.scheduledTimer(withTimeInterval: overlayDelay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.overlayTimer = nil
-            guard self.held, self.sessionActive, self.tabPressed else { return }
+            guard self.sessionActive else { return }
             self.showPanel()
         }
     }
@@ -238,86 +238,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlayTimer?.invalidate()
         overlayTimer = nil
         panel.orderOut(nil)
-        if !windows.isEmpty {
-            let target = windows[selected]
-            activateSelection(target)
-        }
         sessionActive = false
-        tabPressed = false
+        guard windows.indices.contains(selected) else { return }
+        focusObserver.invalidateReads()
+        activation.activate(windows[selected])
     }
 
     private func selectFromMouse(_ index: Int) {
-        guard windows.indices.contains(index) else { return }
+        guard sessionActive, windows.indices.contains(index) else { return }
         selected = index
-        overlayTimer?.invalidate()
-        overlayTimer = nil
-        panel.orderOut(nil)
-        let target = windows[index]
-        activateSelection(target)
-        sessionActive = false
-        tabPressed = false
+        finish()
     }
 
-    private func initialSelection(reverse: Bool) -> Int {
-        guard windows.count > 1 else { return 0 }
-        // 按实时焦点维护的 MRU 队列选择相邻窗口。
-        if let currentID = catalog.frontmostID,
-           let currentIndex = windows.firstIndex(where: { $0.id == currentID }) {
-            return reverse
-                ? (currentIndex - 1 + windows.count) % windows.count
-                : (currentIndex + 1) % windows.count
-        }
-        // 当前窗口可能被显示器或窗口类型过滤，不能跳过第一个候选窗口。
-        return reverse ? windows.count - 1 : 0
-    }
-
-    private func activateSelection(_ target: SwitchableWindow) {
-        activator.activate(target)
-        // 激活请求可能失败或延迟；只在回读系统焦点后更新 MRU。
-        focusObserver.scheduleRead(target.pid, delay: 0.2)
-    }
-
-    // 全屏应用通常有自己的 Cmd+Tab / 键盘交互预期；此时不接管全局热键。
-    private func isFrontmostApplicationFullscreen() -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
-
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        var candidates: [AXUIElement] = []
-        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(axApp, attribute as CFString, &value) == .success,
-               let value {
-                let window = value as! AXUIElement
-                candidates.append(window)
-            }
-        }
-        var windowsValue: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-           let windows = windowsValue as? [AXUIElement] {
-            candidates.append(contentsOf: windows)
-        }
-
-        // Prefer the explicit AX state. It remains reliable when a full-screen
-        // session uses a display arrangement that does not match the window list.
-        for window in candidates {
-            var fullscreenValue: CFTypeRef?
-            if AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &fullscreenValue) == .success,
-               (fullscreenValue as? NSNumber)?.boolValue == true {
-                return true
-            }
-        }
-
-        guard let displayBounds = currentDisplayBounds() else { return false }
+    private func isFullscreen(_ window: AXUIElement) -> Bool {
+        AXUIElementSetMessagingTimeout(window, 0.05)
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, "AXFullScreen" as CFString, &value) == .success,
+           let fullscreen = value as? NSNumber { return fullscreen.boolValue }
+        guard let bounds = currentDisplayBounds(), let frame = axFrame(window) else { return false }
         let tolerance: CGFloat = 8
-        for window in candidates {
-            guard let frame = axFrame(window) else { continue }
-            let matchesDisplay = abs(frame.minX - displayBounds.minX) <= tolerance &&
-                abs(frame.minY - displayBounds.minY) <= tolerance &&
-                abs(frame.width - displayBounds.width) <= tolerance &&
-                abs(frame.height - displayBounds.height) <= tolerance
-            if matchesDisplay { return true }
-        }
-        return false
+        return abs(frame.minX - bounds.minX) <= tolerance &&
+            abs(frame.minY - bounds.minY) <= tolerance &&
+            abs(frame.width - bounds.width) <= tolerance &&
+            abs(frame.height - bounds.height) <= tolerance
     }
 
     private func currentDisplayBounds() -> CGRect? {

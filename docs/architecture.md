@@ -24,7 +24,10 @@ WindowSwitcher/
 │   ├── main.swift                        # 进程入口
 │   ├── AppDelegate.swift                 # 应用生命周期、全局热键、切换会话协调
 │   ├── WindowModels.swift                # 窗口 DTO 与稳定身份
-│   ├── WindowCatalog.swift               # 窗口查询、过滤和 MRU 顺序
+│   ├── WindowCatalog.swift               # 后台查询、过滤和列表快照
+│   ├── WindowFocusObserver.swift         # 应用激活与窗口焦点通知
+│   ├── WindowFocusHistory.swift          # 最近使用窗口顺序
+│   ├── WindowActivationCoordinator.swift # 切换确认与重试
 │   ├── WindowActivator.swift             # 激活指定窗口
 │   └── SwitcherOverlay.swift             # SwiftUI 列表和悬浮面板
 ├── docs/
@@ -39,7 +42,10 @@ WindowSwitcher/
 | --- | --- | --- |
 | `main.swift` | `Application.main` | 创建 `NSApplication`，注册 `AppDelegate`，启动事件循环。 |
 | `AppDelegate.swift` | Controller + 应用协调器 | 接收全局键盘事件，维护一次 Cmd+Tab 会话，调用查询、展示和激活能力。 |
-| `WindowCatalog.swift` | 查询 Service + 内存仓储 | 通过 Accessibility API 查询普通窗口，维护 MRU（最近使用）顺序。 |
+| `WindowCatalog.swift` | 查询 Service + 内存仓储 | 后台查询普通窗口，按当前显示器生成快照。 |
+| `WindowFocusObserver.swift` | 事件监听器 | 接收窗口焦点通知，按进程管理补读任务。 |
+| `WindowFocusHistory.swift` | 内存仓储 | 维护全局 MRU（最近使用）顺序。 |
+| `WindowActivationCoordinator.swift` | 应用服务 | 跟踪本次切换目标并校验实际焦点。 |
 | `WindowActivator.swift` | Command Service | 将目标应用与目标窗口设置为前台和焦点。 |
 | `SwitcherOverlay.swift` | View / 前端组件 | 通过 SwiftUI 渲染窗口列表，通过 `NSPanel` 显示悬浮层。 |
 | `WindowModels.swift` | DTO / Value Object | 描述可切换窗口及其稳定身份。 |
@@ -47,14 +53,14 @@ WindowSwitcher/
 ## 核心调用链
 
 ```text
-用户按下 Cmd
+用户第一次按下 Cmd+Tab
   → AppDelegate 收到 CGEvent 全局事件
-  → WindowCatalog.windows() 查询并按 MRU 排序窗口
+  → WindowCatalog.snapshot() 从缓存生成按 MRU 排序的当前屏幕快照
   → AppDelegate 计算初始选中项
   → 用户重复按 Tab：更新 selected
   → 超过短延迟：SwitcherOverlay 显示列表
   → 用户松开 Cmd 或鼠标点击：WindowActivator.activate()
-  → WindowCatalog.markRecentlyUsed() 更新 MRU
+  → WindowActivationCoordinator 确认焦点后更新 MRU
 ```
 
 `AppDelegate` 是唯一的流程协调点；其他类型不应直接互相修改状态。
@@ -79,11 +85,11 @@ WindowSwitcher/
 
 ### MRU 顺序
 
-`WindowCatalog` 使用 `recentIDs` 保存最近使用窗口，数组首项即最近确认获得焦点的窗口；下一次 Cmd+Tab 优先选择当前窗口之后的最近窗口。
+每个普通应用注册一个 AX 观察者。前台应用发送焦点窗口变化时，直接记录通知中的窗口。应用激活和主窗口变化触发后台补读，每个进程独立校验请求。应用漏发通知时，首次 Tab 会校准当前焦点，期间遗漏的中间窗口可能无法恢复。
 
-`WindowFocusObserver.swift` 为运行中的普通应用注册应用级 AX 焦点观察者，并在应用启动、退出和切到前台时维护监听。通知到达后短暂合并并在后台读取真实焦点，过期的读取结果不会覆盖较新的事件。切换器发出激活请求后也会回读焦点；只有实际读取到的窗口才更新 MRU，鼠标切换同样会更新顺序。部分应用可能不发送焦点通知，此时按快捷键时的焦点读取是兜底，无法补回未观察到的中间切换历史。
+`WindowFocusHistory` 记录跨显示器的焦点顺序。窗口身份由 PID 和 AX 对象的 `CFEqual` 判断，`CFHash` 只用于哈希查找。首次 Tab 按鼠标所在屏幕筛选候选，正向跳过当前窗口，当前窗口被过滤时选第一项。按住 Command 连续按 Tab 时使用同一份快照。
 
-窗口身份不能直接依赖 Swift 中某次返回的 `AXUIElement` 包装对象。项目通过 `PID + CFHash(AXUIElement)` 生成稳定 `WindowIdentity`，并使用 `CFEqual` 精确判断是否是同一个 AX 对象，避免同一应用内同尺寸或重叠窗口被合并。
+发起切换后立即回读焦点，尚未确认时每隔 100 毫秒再读一次，最多追加三次。等待期间快速再次切换会在快照中临时将目标排到首位。新切换或鼠标按下会取消旧的确认任务。回读失败时保留已确认的历史。
 
 ## 台前调度与多显示器
 
